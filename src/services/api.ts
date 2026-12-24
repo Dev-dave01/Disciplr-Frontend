@@ -29,6 +29,7 @@ import {
 import { isDemoModeActive } from "./demoMode";
 import { env } from "../config/env";
 import { addBreadcrumb, normaliseApiEndpoint } from "../utils/breadcrumbs";
+import { buildTransactionsQuery, type TransactionsApiQuery } from "../utils/transactionsQuery";
 
 export const getRawApiBase = (): string | null => {
   const raw = env.apiBase?.trim();
@@ -58,7 +59,7 @@ const _loggedUnknownTypes = new Set<string>();
  * Fallback activity status used when the API returns an unrecognized `status`
  * string.
  */
-export const FALLBACK_ACTIVITY_STATUS: VaultActivityRecord["status"] = "pending";
+export const FALLBACK_ACTIVITY_STATUS: NonNullable<VaultActivityRecord["status"]> = "pending";
 
 const VALID_VAULT_STATUSES: ReadonlySet<string> = new Set<VaultStatus>([
   "active",
@@ -75,7 +76,7 @@ const VALID_ACTIVITY_TYPES: ReadonlySet<string> = new Set<VaultTransaction["type
   "redirect",
 ]);
 
-const VALID_ACTIVITY_STATUSES: ReadonlySet<string> = new Set<VaultActivityRecord["status"]>([
+const VALID_ACTIVITY_STATUSES: ReadonlySet<string> = new Set<NonNullable<VaultActivityRecord["status"]>>([
   "confirmed",
   "pending",
   "failed",
@@ -123,9 +124,9 @@ export function _resetLoggedUnknownTypes(): void {
   _loggedUnknownTypes.clear();
 }
 
-export function normalizeActivityStatus(status: unknown): VaultActivityRecord["status"] {
+export function normalizeActivityStatus(status: unknown): NonNullable<VaultActivityRecord["status"]> {
   if (typeof status === "string" && VALID_ACTIVITY_STATUSES.has(status)) {
-    return status as VaultActivityRecord["status"];
+    return status as NonNullable<VaultActivityRecord["status"]>;
   }
   return FALLBACK_ACTIVITY_STATUS;
 }
@@ -1322,69 +1323,121 @@ export interface ListActivityOptions {
 
 export async function apiListActivity(options: ListActivityOptions = {}): Promise<VaultActivityRecord[]> {
   if (!isApiEnabled()) throw new ApiError("API not configured", 0);
-  const query = options.vaultId ? `?vaultId=${encodeURIComponent(options.vaultId)}` : "";
-  const txEndpoint = `/transactions${query}`;
-  const [rawActs, rawVaults] = await Promise.all([
-    request<unknown>(txEndpoint, { headers: walletHeaders() }),
-    request<unknown>("/vaults"),
-  ]);
-  if (!Array.isArray(rawActs)) {
-    throw invalidResponseError(txEndpoint, ["Expected an array of activities."]);
+  const rows: VaultActivityRecord[] = [];
+  let cursor: string | undefined;
+  let hasMore = true;
+  while (hasMore) {
+    const page = await apiListTransactionsPage(
+      { ...(options.vaultId ? { vaultId: options.vaultId } : {}), sort: "timestamp", dir: "desc" },
+      { cursor, limit: 100 },
+    );
+    rows.push(...page.rows);
+    cursor = page.nextCursor ?? undefined;
+    hasMore = page.hasMore;
   }
-  if (!Array.isArray(rawVaults)) {
-    throw invalidResponseError("/vaults", ["Expected an array of vaults."]);
+  return rows;
+}
+
+export interface ApiTransactionsPage {
+  rows: VaultActivityRecord[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  total?: number;
+}
+
+export function parseApiTransactionsPage(raw: unknown): ParseResult<ApiTransactionsPage> {
+  if (!isRecordValue(raw) || !Array.isArray(raw.data) || !isRecordValue(raw.pagination)) {
+    return { ok: false, issues: ["Transactions response must include data and pagination."] };
   }
 
-  const vaults: ApiVault[] = [];
-  rawVaults.forEach((item, index) => {
-    const parsed = parseApiVault(item);
-    if (!parsed.ok) {
-      logger.warn("Dropping invalid vault from /vaults response in apiListActivity", {
-        index,
-        issues: parsed.issues,
-      });
+  const pagination = raw.pagination;
+  if (typeof pagination.has_more !== "boolean") {
+    return { ok: false, issues: ["Transactions pagination has_more must be a boolean."] };
+  }
+  if (pagination.next_cursor !== undefined && pagination.next_cursor !== null && typeof pagination.next_cursor !== "string") {
+    return { ok: false, issues: ["Transactions pagination next_cursor must be a string or null."] };
+  }
+  if (pagination.has_more && typeof pagination.next_cursor !== "string") {
+    return { ok: false, issues: ["Transactions pagination must include next_cursor when has_more is true."] };
+  }
+  const total = pagination.total;
+  if (total !== undefined && (typeof total !== "number" || !Number.isFinite(total) || total < 0)) {
+    return { ok: false, issues: ["Transactions pagination total must be a non-negative number."] };
+  }
+
+  const rows: VaultActivityRecord[] = [];
+  const issues: string[] = [];
+  raw.data.forEach((value, index) => {
+    const prefix = `Transactions data[${index}]`;
+    if (!isRecordValue(value)) {
+      issues.push(`${prefix} must be an object.`);
       return;
     }
-    vaults.push(parsed.value);
-  });
 
-  const acts: ApiActivity[] = [];
-  rawActs.forEach((item, index) => {
-    const parsed = parseApiActivity(item);
-    if (!parsed.ok) {
-      logger.warn("Dropping invalid activity from API response", {
-        endpoint: txEndpoint,
-        index,
-        issues: parsed.issues,
-      });
+    const type = value.type;
+    const amount = parseFiniteAmount(value.amount, Number.NaN);
+    const timestamp = value.stellar_timestamp ?? value.created_at;
+    const rowIssues: string[] = [];
+    if (typeof value.id !== "string" || value.id.length === 0) rowIssues.push(`${prefix}.id must be a non-empty string.`);
+    if (typeof type !== "string") rowIssues.push(`${prefix}.type is invalid.`);
+    if (!Number.isFinite(amount)) rowIssues.push(`${prefix}.amount must be finite.`);
+    if (typeof timestamp !== "string" || !Number.isFinite(new Date(timestamp).getTime())) rowIssues.push(`${prefix} timestamp is invalid.`);
+    if (value.vault_id !== undefined && value.vault_id !== null && typeof value.vault_id !== "string") {
+      rowIssues.push(`${prefix}.vault_id must be a string.`);
+    }
+    if (rowIssues.length > 0) {
+      issues.push(...rowIssues);
       return;
     }
-    acts.push(parsed.value);
-  });
 
-  const names = new Map(vaults.map((v) => [v.id, v] as const));
-  return acts.map((a) => {
-    const v = names.get(a.vaultId);
-    const ts = new Date(a.createdAt);
-    const normalizedType = normalizeActivityType(a.type);
-    return {
-      id: a.id,
-      type: normalizedType,
-      vaultId: a.vaultId,
-      vault: v ? v.name || a.vaultId : a.vaultId,
-      amount: parseFiniteAmount(a.amount, 0),
-      amountExact: a.amount,
-      fee: a.fee == null ? null : parseFiniteAmount(a.fee, 0),
-      ...(a.fee != null ? { feeExact: String(a.fee) } : {}),
-      block: 0,
-      hash: a.hash,
-      status: normalizeActivityStatus(a.status),
-      from: v?.creator ?? "",
-      to: normalizedType === "redirect" ? (v ? v.failureDestination ?? "" : "") : (v ? v.successDestination ?? "" : ""),
-      timestamp: ts,
-      memo: a.memo,
-    };
+    const ledger = value.stellar_ledger;
+    rows.push({
+      id: value.id as string,
+      type: normalizeActivityType(type),
+      ...(typeof value.vault_id === "string" ? { vaultId: value.vault_id } : {}),
+      vault: typeof value.vault_id === "string" ? value.vault_id : "—",
+      amount,
+      amountExact: String(value.amount),
+      fee: value.fee == null ? null : parseFiniteAmount(value.fee, 0),
+      ...(value.fee != null ? { feeExact: String(value.fee) } : {}),
+      block: typeof ledger === "number" && Number.isFinite(ledger) ? ledger : 0,
+      hash: typeof value.tx_hash === "string" ? value.tx_hash : "",
+      status: normalizeActivityStatus(value.status ?? "confirmed"),
+      from: typeof value.from_account === "string" ? value.from_account : "",
+      to: typeof value.to_account === "string" ? value.to_account : "",
+      timestamp: new Date(timestamp as string),
+      memo: typeof value.memo === "string" ? value.memo : "",
+    });
   });
+  if (issues.length > 0) return { ok: false, issues };
+
+  return {
+    ok: true,
+    value: {
+      rows,
+      nextCursor: typeof pagination.next_cursor === "string" ? pagination.next_cursor : null,
+      hasMore: pagination.has_more,
+      ...(typeof total === "number" ? { total } : {}),
+    },
+  };
+}
+
+export async function apiListTransactionsPage(
+  query: TransactionsApiQuery,
+  options: { cursor?: string; limit?: number; signal?: AbortSignal } = {},
+): Promise<ApiTransactionsPage> {
+  if (!isApiEnabled()) throw new ApiError("API not configured", 0);
+  const params = buildTransactionsQuery(query, options);
+  const queryString = params.toString();
+  const endpoint = `/transactions${queryString ? `?${queryString}` : ""}`;
+  const raw = await request<unknown>(endpoint, {
+    signal: options.signal,
+    headers: walletHeaders(),
+    responseMode: "body",
+  });
+  const parsed = parseApiTransactionsPage(raw);
+  if (!parsed.ok) throw invalidResponseError(endpoint, parsed.issues);
+  return parsed.value;
 }
 
 export interface ApiStats {

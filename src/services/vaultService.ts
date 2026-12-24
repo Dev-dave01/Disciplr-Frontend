@@ -40,6 +40,7 @@ import {
   apiApproveMilestone,
   apiSubmitValidation,
   apiListActivity,
+  apiListTransactionsPage,
   apiListTransactions,
   apiStats,
   buildVaultQuery,
@@ -48,12 +49,14 @@ import {
   type ApiStats,
   type ApproveMilestoneInput,
   type ApproveMilestoneResult,
+  type ApiTransactionsPage,
   type VaultFilter,
   type VaultsPage,
 } from "./api";
 import { getSession } from "../Zustand/sessionBoundary";
 import { toBackendNetworkId } from "../utils/networkMismatch";
 import { isDemoModeActive, setDemoMode } from "./demoMode";
+import type { TransactionsApiQuery } from "../utils/transactionsQuery";
 import {
   getDemoStore,
   demoCreateVault,
@@ -183,7 +186,7 @@ export interface VaultActivityRecord {
   feeExact?: string;
   block: number;
   hash: string;
-  status: "confirmed" | "pending" | "failed";
+  status?: "confirmed" | "pending" | "failed";
   from: string;
   to: string;
   timestamp: Date;
@@ -409,6 +412,28 @@ export function getCachedActivity(): VaultActivityRecord[] {
 export function activityCacheKey(): string {
   const networkId = toBackendNetworkId(getSession().network);
   return networkId ? `activity:${networkId}` : "activity";
+}
+
+export async function listTransactionsPage(
+  query: TransactionsApiQuery,
+  options: { cursor?: string; limit?: number; signal?: AbortSignal; resolveVaultNames?: boolean } = {},
+): Promise<ApiTransactionsPage> {
+  const page = await apiListTransactionsPage(query, options);
+  if (options.resolveVaultNames === false) return page;
+  const vaultIds = [...new Set(page.rows.flatMap((row) => row.vaultId ? [row.vaultId] : []))];
+  const vaults = await Promise.all(vaultIds.map((id) => getVault(id, {
+    force: false,
+    staleMs: 5 * 60_000,
+  })));
+  const names = new Map(vaultIds.map((id, index) => [id, vaults[index]?.name ?? id]));
+
+  return {
+    ...page,
+    rows: page.rows.map((row) => ({
+      ...row,
+      vault: row.vaultId ? names.get(row.vaultId) ?? row.vaultId : row.vault,
+    })),
+  };
 }
 
 /**
