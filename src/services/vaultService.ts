@@ -29,6 +29,7 @@ import { normalizeEvidenceUrl } from "../utils/url";
 import {
   isApiEnabled,
   apiListVaults,
+  apiListVaultsPage,
   apiGetVault,
   apiCreateVault,
   apiValidateNextMilestone,
@@ -48,6 +49,7 @@ import {
   type ApproveMilestoneInput,
   type ApproveMilestoneResult,
   type VaultFilter,
+  type VaultsPage,
 } from "./api";
 import { getSession } from "../Zustand/sessionBoundary";
 import { toBackendNetworkId } from "../utils/networkMismatch";
@@ -198,7 +200,7 @@ export { setDemoMode, isDemoModeActive };
 // when the real backend lands. Page components depend solely on the
 // Promise-based interface below and will need zero changes.
 
-export type { VaultFilter } from "./api";
+export type { VaultFilter, VaultsPage } from "./api";
 
 /**
  * Offline equivalent of the API's `?creator=&status=` query, for fixtures.
@@ -241,6 +243,36 @@ export async function listVaults(
     return filterVaults(mergeDemoVaults(baseVaults), filter);
   }
   return baseVaults;
+}
+
+/** Cache key of one server page. Starts with "vaults" so `invalidateVaultCaches` drops it. */
+export function vaultsPageCacheKey(filter?: VaultFilter): string {
+  return `vaults:page${buildVaultQuery(filter)}`;
+}
+
+/**
+ * One server-side page of vaults (API mode only). The cache key carries every
+ * query param. Pages are never served stale: past the freshness window the
+ * page is refetched before it is shown.
+ */
+export async function listVaultsPage(
+  filter: VaultFilter,
+  options: CacheOptions & { signal?: AbortSignal } = {},
+): Promise<VaultsPage> {
+  const { signal, ...cacheOptions } = options;
+  const load = () =>
+    cached(vaultsPageCacheKey(filter), () => apiListVaultsPage(filter, signal), {
+      maxAgeMs: 15_000,
+      ...cacheOptions,
+    });
+  try {
+    return await load();
+  } catch (error) {
+    // We may have joined an identical request that its own caller aborted.
+    const aborted = (error as { name?: unknown } | null)?.name === "AbortError";
+    if (aborted && signal && !signal.aborted) return load();
+    throw error;
+  }
 }
 
 /** Summary stats scoped to a creator (`GET /stats?creator=`); null offline. */

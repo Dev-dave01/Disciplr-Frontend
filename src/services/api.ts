@@ -816,7 +816,18 @@ export function toVault(v: ApiVault): Vault {
   };
 }
 
-export interface VaultFilter { creator?: string; status?: string | string[] }
+/** Sort fields accepted by the backend `GET /vaults` route. */
+export type VaultSortBy = "createdAt" | "amount" | "endTimestamp" | "status";
+export type VaultSortOrder = "asc" | "desc";
+
+export interface VaultFilter {
+  creator?: string;
+  status?: string | string[];
+  page?: number;
+  pageSize?: number;
+  sortBy?: VaultSortBy;
+  sortOrder?: VaultSortOrder;
+}
 
 /** Reduce a status select (single or list) to its non-blank values. */
 export function normalizeStatusValues(status?: string | string[]): string[] {
@@ -837,19 +848,15 @@ export function buildVaultQuery(filter?: VaultFilter): string {
   for (const status of normalizeStatusValues(filter?.status).sort()) {
     parts.push(`status=${encodeURIComponent(status)}`);
   }
+  if (filter?.page !== undefined) parts.push(`page=${filter.page}`);
+  if (filter?.pageSize !== undefined) parts.push(`pageSize=${filter.pageSize}`);
+  if (filter?.sortBy) parts.push(`sortBy=${filter.sortBy}`);
+  if (filter?.sortOrder) parts.push(`sortOrder=${filter.sortOrder}`);
   return parts.length ? `?${parts.join("&")}` : "";
 }
 
-export const apiListVaults = async (
-  filter?: VaultFilter,
-  signal?: AbortSignal,
-): Promise<Vault[]> => {
-  if (!isApiEnabled()) throw new ApiError("API not configured", 0);
-  const endpoint = `/vaults${buildVaultQuery(filter)}`;
-  const raw = await request<unknown>(endpoint, signal ? { signal } : undefined);
-  if (!Array.isArray(raw)) {
-    throw invalidResponseError(endpoint, ["Expected an array of vaults."]);
-  }
+/** Parse vault rows, dropping (and logging) the ones that fail validation. */
+function parseVaultRows(raw: unknown[], endpoint: string): Vault[] {
   const vaults: Vault[] = [];
   raw.forEach((item, index) => {
     const parsed = parseApiVault(item);
@@ -864,7 +871,68 @@ export const apiListVaults = async (
     vaults.push(toVault(parsed.value));
   });
   return vaults;
+}
+
+export const apiListVaults = async (
+  filter?: VaultFilter,
+  signal?: AbortSignal,
+): Promise<Vault[]> => {
+  if (!isApiEnabled()) throw new ApiError("API not configured", 0);
+  const endpoint = `/vaults${buildVaultQuery(filter)}`;
+  const raw = await request<unknown>(endpoint, signal ? { signal } : undefined);
+  if (!Array.isArray(raw)) {
+    throw invalidResponseError(endpoint, ["Expected an array of vaults."]);
+  }
+  return parseVaultRows(raw, endpoint);
 };
+
+/** One page of vaults plus the number of vaults matching the filter. */
+export interface VaultsPage {
+  items: Vault[];
+  total: number;
+}
+
+function readPageTotal(raw: unknown): number | null {
+  if (!isRecord(raw)) return null;
+  const pagination = isRecord(raw.pagination) ? raw.pagination : {};
+  for (const value of [pagination.total, pagination.totalItems, raw.total, raw.totalCount, raw.totalItems]) {
+    const total = typeof value === "string" && value.trim() ? Number(value) : value;
+    if (typeof total === "number" && Number.isFinite(total) && total >= 0) return total;
+  }
+  return null;
+}
+
+/** Request one server-paged, server-sorted page of vaults. */
+export async function apiListVaultsPage(
+  filter: VaultFilter = {},
+  signal?: AbortSignal,
+): Promise<VaultsPage> {
+  if (!isApiEnabled()) throw new ApiError("API not configured", 0);
+  const endpoint = `/vaults${buildVaultQuery(filter)}`;
+  const raw = await request<unknown>(endpoint, {
+    responseMode: "body",
+    ...(signal ? { signal } : {}),
+  });
+  const rows = Array.isArray(raw)
+    ? raw
+    : isRecord(raw)
+      ? [raw.data, raw.items, raw.vaults].find((value): value is unknown[] => Array.isArray(value))
+      : undefined;
+  if (!rows) {
+    throw invalidResponseError(endpoint, ["Expected a page of vaults."]);
+  }
+  const items = parseVaultRows(rows, endpoint);
+  const total = readPageTotal(raw);
+  if (total !== null) return { items, total };
+
+  // No total in the response: fall back to what the rows themselves tell us.
+  const pageSize = filter.pageSize ?? rows.length;
+  const offset = ((filter.page ?? 1) - 1) * pageSize;
+  if (rows.length > pageSize) {
+    return { items: items.slice(offset, offset + pageSize), total: items.length };
+  }
+  return { items, total: offset + rows.length };
+}
 
 /** Raw `/transactions` feed (all vaults); callers filter to the vaults they own. */
 export const apiListTransactions = (): Promise<ApiActivity[]> => {
