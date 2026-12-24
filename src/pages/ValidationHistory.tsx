@@ -259,10 +259,10 @@ export default function ValidationHistory() {
 
         <div className="flex flex-col gap-1">
           <label className="flex flex-col gap-1">
-            <Text role="caption" as="span" className="history-muted">To</Text>
+            <Text role="caption" as="span" className="history-muted">{t('verifier.history.to')}</Text>
             <input
               type="date"
-              aria-label="Filter validation history to date"
+              aria-label={t('verifier.history.toLabel')}
               value={query.to}
               onChange={(event) => handleToChange(event.target.value)}
               className="history-control"
